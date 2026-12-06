@@ -8,44 +8,52 @@
 // no network). The registry existence check only runs when explicitly enabled.
 
 import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { pathToFileURL } from 'node:url';
-
 import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 
 const run = promisify(execFile);
 
-// Resolve the `npm` executable without a shell (shell:true triggers DEP0190).
-//   - Windows: `npm` is a .cmd shim that execFile cannot spawn directly
-//     (EINVAL); invoke the real cli.js with the current Node instead.
-//   - POSIX (CI): plain `npm` works.
+const SEMVER_RE =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+
 function npmInvocation() {
   if (process.platform === 'win32') {
-    const npmCli = join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
+    const npmCli = join(
+      dirname(process.execPath),
+      'node_modules',
+      'npm',
+      'bin',
+      'npm-cli.js',
+    );
     return { bin: process.execPath, args: [npmCli] };
   }
   return { bin: 'npm', args: [] };
 }
 
-/** Does `version` carry a prerelease component (e.g. 0.1.0-beta.1)? */
+/** Does `version` carry a valid semver prerelease component (e.g. 0.1.0-beta.1)? */
 export function isPrereleaseVersion(version) {
-  return typeof version === 'string' && /^[0-9]+\.[0-9]+\.[0-9]+-.+/.test(version);
+  if (typeof version !== 'string') return false;
+  const match = SEMVER_RE.exec(version);
+  return Boolean(match?.[4]);
 }
 
-/** Beta phase: only prerelease versions may be released. Rejects stable 0.1.0. */
-export function assertPrerelease(version) {
-  if (!isPrereleaseVersion(version)) {
-    throw new Error(
-      `refusing version '${version}': not a prerelease (beta-phase workflow allows prerelease only)`,
-    );
+/** Validate strict semver (stable `x.y.z` or prerelease `x.y.z-tag`). */
+export function assertValidSemver(version) {
+  if (typeof version !== 'string' || !SEMVER_RE.test(version)) {
+    throw new Error(`refusing version '${version}': not a valid semver string`);
   }
   return version;
 }
 
-/** v0.1 beta channel: any prerelease publishes under the `beta` tag, never `latest`. */
-export function deriveBetaTag(version) {
-  assertPrerelease(version);
-  return 'beta';
+/**
+ * Derive npm dist-tag from semver:
+ * - stable (`0.1.0`) -> `latest`
+ * - prerelease (`0.1.0-beta.1`) -> `beta` (never `latest`)
+ */
+export function deriveDistTag(version) {
+  assertValidSemver(version);
+  return isPrereleaseVersion(version) ? 'beta' : 'latest';
 }
 
 /** Versions on npm are immutable — never republish. */
@@ -62,56 +70,56 @@ export function assertVersionNotPublished(version, exists) {
 export function assertRepositoryUrl(repository) {
   const expected = 'piperland/async';
   if (repository !== expected) {
-    throw new Error(`refusing release from '${repository}' (expected ${expected})`);
+    throw new Error(
+      `refusing release from '${repository}' (expected ${expected})`,
+    );
   }
   return repository;
 }
 
 /** Query the live npm registry for `@piperland/async@version`. */
 export async function versionExistsOnRegistry(version) {
-  try {
     const { bin, args } = npmInvocation();
     const { stdout } = await run(bin, [
       ...args,
       'view',
-      `@piperland/async@${version}`,
-      'version',
+      '@piperland/async',
+      'versions',
       '--json',
     ]);
-    const trimmed = stdout.trim();
-    if (!trimmed || trimmed === '[]') return false;
-    const parsed = JSON.parse(trimmed);
-    return Array.isArray(parsed) ? parsed.length > 0 : Boolean(parsed);
-  } catch {
-    // `npm view <pkg>@<v> version` exits non-zero when the version does not exist.
-    return false;
-  }
+    const parsed = JSON.parse(stdout);
+    if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === 'string')) {
+      throw new Error('unexpected npm registry versions response');
+    }
+    return parsed.includes(version);
 }
 
-/**
- * Full guard. `--no-registry` may appear anywhere and skips the live existence
- * check (CI uses the live check; local prep uses --no-registry).
- *
- * With no version argument, reads it from the local package.json (used by
- * `pnpm release:check`, avoiding fragile shell command substitution).
- */
 export async function main(argv) {
   const noRegistry = argv.includes('--no-registry');
-  const positionals = argv.filter((a) => a !== '--no-registry');
+  const printTag = argv.includes('--print-tag');
+  const positionals = argv.filter(
+    (a) => a !== '--no-registry' && a !== '--print-tag',
+  );
   const [maybeVersion, repository] = positionals;
   let version = maybeVersion;
   if (!version) {
     const { readFileSync } = await import('node:fs');
-    version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+    version = JSON.parse(
+      readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+    ).version;
   }
-  assertPrerelease(version);
+  assertValidSemver(version);
   if (repository) assertRepositoryUrl(repository);
-  const tag = deriveBetaTag(version);
+  const tag = deriveDistTag(version);
   if (!noRegistry && (await versionExistsOnRegistry(version))) {
     assertVersionNotPublished(version, true);
   }
-  const where = repository ? ` repo=${repository}` : '';
-  console.log(`release guard OK: version=${version} tag=${tag}${where}`);
+  if (printTag) {
+    console.log(tag);
+  } else {
+    const where = repository ? ` repo=${repository}` : '';
+    console.log(`release guard OK: version=${version} tag=${tag}${where}`);
+  }
   return { version, tag };
 }
 

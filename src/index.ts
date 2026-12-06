@@ -1,7 +1,12 @@
+export type { AnyOptions } from './any.js';
 export { any } from './any.js';
+export type { MapOptions } from './map.js';
 export { map } from './map.js';
+export type { RaceOptions } from './race.js';
 export { race } from './race.js';
+export type { RetryOptions } from './retry.js';
 export { retry } from './retry.js';
-export type { Scope } from './scope.js';
+export type { Scope, ScopeOptions } from './scope.js';
 export { scope } from './scope.js';
+export type { TimeoutOptions } from './timeout.js';
 export { timeout } from './timeout.js';

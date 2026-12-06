@@ -1,6 +1,6 @@
 import { type Awaitable, createOwned } from './internal/owned.js';
 
-interface RaceOptions {
+export interface RaceOptions {
   /** External/parent AbortSignal. Parent abort wins if it aborts first. */
   signal?: AbortSignal;
 }
@@ -45,16 +45,6 @@ export function race<T>(
   }
 
   const parent = options.signal;
-  // A race-internal controller used ONLY to cancel losing competitors.
-  const raceController = new AbortController();
-  // Competitors receive the parent composed with the race-internal controller.
-  const competitorSignal = parent
-    ? AbortSignal.any([parent, raceController.signal])
-    : raceController.signal;
-
-  const owned = createOwned(competitorSignal, () => {
-    // Losing competitor failures are secondary (observed, not unhandled).
-  });
 
   // Materialize the iterable once (workers start in the same JS turn).
   let workerFns: Array<(signal: AbortSignal) => Awaitable<T>>;
@@ -63,6 +53,12 @@ export function race<T>(
   } catch (error) {
     return Promise.reject(error);
   }
+
+  // An already-aborted parent must reject WITHOUT starting any worker.
+  if (parent?.aborted) {
+    return Promise.reject(parent.reason);
+  }
+
   if (workerFns.length === 0) {
     return Promise.reject(new Error('race() requires at least one worker'));
   }
@@ -85,6 +81,17 @@ export function race<T>(
     }
   }
 
+  // A race-internal controller used ONLY to cancel losing competitors.
+  const raceController = new AbortController();
+  // Competitors receive the parent composed with the race-internal controller.
+  const competitorSignal = parent
+    ? AbortSignal.any([parent, raceController.signal])
+    : raceController.signal;
+
+  const owned = createOwned(competitorSignal, () => {
+    // Losing competitor failures are secondary (observed, not unhandled).
+  });
+
   const competitorPromises = workerFns.map((fn) => {
     let promise: Promise<T>;
     try {
@@ -98,19 +105,29 @@ export function race<T>(
 
   return new Promise<T>((resolve, reject) => {
     let selected = false;
-    let parentAborted = false;
 
-    if (parent?.aborted) {
-      parentAborted = true;
+    function detachParent(): void {
+      if (parent) {
+        parent.removeEventListener('abort', onParentAbort);
+      }
     }
+
+    function onParentAbort(): void {
+      if (selected || !parent?.aborted) return;
+      selected = true;
+      detachParent();
+      const reason = parent.reason;
+      void owned.settle().then(() => {
+        reject(reason);
+      });
+    }
+
     if (parent) {
-      parent.addEventListener(
-        'abort',
-        () => {
-          parentAborted = true;
-        },
-        { once: true },
-      );
+      if (parent.aborted) {
+        onParentAbort();
+      } else {
+        parent.addEventListener('abort', onParentAbort, { once: true });
+      }
     }
 
     function settle(
@@ -120,16 +137,12 @@ export function race<T>(
     ): void {
       if (selected) return;
       selected = true;
+      detachParent();
       // Request cancellation of all remaining competitors (race-internal only).
       if (!raceController.signal.aborted) {
         raceController.abort(LOST_RACE_REASON);
       }
       void owned.settle().then(() => {
-        // Parent abort is authoritative if it happened before selection.
-        if (parentAborted && parent?.aborted) {
-          reject(parent.reason);
-          return;
-        }
         if (valueOrError.kind === 'value') {
           resolve(valueOrError.value);
         } else {

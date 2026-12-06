@@ -1,11 +1,11 @@
 import type { Awaitable } from './internal/owned.js';
-import { composeSignal } from './internal/signal.js';
+import { setSafeTimeout } from './internal/timer.js';
 import {
   assertFiniteNonNegative,
   assertPositiveInteger,
 } from './internal/validate.js';
 
-interface RetryOptions {
+export interface RetryOptions {
   /** Number of attempts INCLUDING the first execution. Default 3. */
   attempts?: number;
   /** Fixed milliseconds between failed attempts. Default 0. */
@@ -38,15 +38,10 @@ export function retry<T>(
   assertPositiveInteger(attempts, 'attempts');
   assertFiniteNonNegative(delay, 'delay');
 
-  const { signal } = composeSignal(options.signal);
-
-  // The worker receives the SAME composed signal across all attempts.
-  // v0.1 retry has no per-attempt timeout or manual attempt cancellation, so an
-  // attempt-specific AbortController provides no semantic value. Reusing one
-  // signal per retry call eliminates N-1 AbortController + AbortSignal.any
-  // allocations (the dominant retry fixed cost). Parent abort still propagates
-  // via `signal`; the `signal.aborted` check below prevents post-abort attempts.
-  const attemptSignal = signal;
+  // retry() never aborts its own signal, so when a parent signal is passed we
+  // forward it directly instead of allocating an unused AbortController +
+  // AbortSignal.any wrapper.
+  const signal = options.signal ?? new AbortController().signal;
 
   return (async () => {
     for (let attempt = 1; attempt <= attempts; attempt++) {
@@ -55,7 +50,7 @@ export function retry<T>(
       }
 
       try {
-        return await worker(attemptSignal);
+        return await worker(signal);
       } catch (error) {
         // Parent aborted → cancellation, NOT retryable.
         if (signal.aborted) {
@@ -82,12 +77,12 @@ export function retry<T>(
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
+    const cancelTimer = setSafeTimeout(() => {
       signal.removeEventListener('abort', onAbort);
       resolve();
     }, ms);
     const onAbort = (): void => {
-      clearTimeout(timer);
+      cancelTimer();
       reject(signal.reason);
     };
     signal.addEventListener('abort', onAbort, { once: true });

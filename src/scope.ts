@@ -20,7 +20,7 @@ export interface Scope {
   spawn<T>(worker: (signal: AbortSignal) => Awaitable<T>): Promise<T>;
 }
 
-interface ScopeOptions {
+export interface ScopeOptions {
   /** External AbortSignal to compose with the scope's own cancellation. */
   signal?: AbortSignal;
 }
@@ -51,20 +51,17 @@ export function scope<T>(
   const { controller, signal } = composeSignal(options.signal);
   let phase: ScopePhase = 'open';
 
-  const owned = createOwned(signal, () => {
+  const owned = createOwned(signal, (error) => {
     // First authoritative child failure: cancel siblings (fail-fast).
-    requestCancellation(controller, signal, owned.failure);
+    requestCancellation(controller, signal, error);
   });
 
   // External/parent cancellation is authoritative if it is the first terminal
   // cause (error precedence law).
-  signal.addEventListener(
-    'abort',
-    () => {
-      owned.recordCancellation(signal.reason);
-    },
-    { once: true },
-  );
+  const onAbort = (): void => {
+    owned.recordCancellation(signal.reason);
+  };
+  signal.addEventListener('abort', onAbort, { once: true });
 
   // The scope stops accepting work when it is closing OR when its effective
   // signal has aborted (cancellation/closing in progress).
@@ -96,6 +93,7 @@ export function scope<T>(
     // without running the callback.
     if (signal.aborted) {
       phase = 'closed';
+      signal.removeEventListener('abort', onAbort);
       owned.recordCancellation(signal.reason);
       throw signal.reason;
     }
@@ -105,12 +103,15 @@ export function scope<T>(
       result = await callback(s);
     } catch (error) {
       phase = 'closing';
-      // callback failure is authoritative if it is the first terminal cause
-      if (owned.failure === undefined && !signal.aborted) {
+      // callback failure is authoritative if it is the first terminal cause;
+      // record it before aborting so `throw undefined` is preserved verbatim.
+      if (!owned.hasFailure && !signal.aborted) {
+        owned.recordCancellation(error);
         requestCancellation(controller, signal, error);
       }
       await owned.settle();
       phase = 'closed';
+      signal.removeEventListener('abort', onAbort);
       throw authoritativeError(error);
     }
 
@@ -118,7 +119,8 @@ export function scope<T>(
     phase = 'closing';
     await owned.settle();
     phase = 'closed';
-    if (owned.failure !== undefined) {
+    signal.removeEventListener('abort', onAbort);
+    if (owned.hasFailure) {
       throw owned.failure;
     }
     return result;
@@ -127,7 +129,7 @@ export function scope<T>(
   function authoritativeError(callbackError: unknown): unknown {
     // Error precedence: FIRST terminal cause wins.
     //   child failure > callback failure > external cancellation
-    if (owned.failure !== undefined) {
+    if (owned.hasFailure) {
       return owned.failure;
     }
     if (signal.aborted) {

@@ -1,6 +1,6 @@
 import { type Awaitable, createOwned } from './internal/owned.js';
 
-interface AnyOptions {
+export interface AnyOptions {
   /** External/parent AbortSignal. Parent abort wins if it aborts first. */
   signal?: AbortSignal;
 }
@@ -48,18 +48,6 @@ export function any<T>(
   }
 
   const parent = options.signal;
-  // An any-internal controller used ONLY to cancel still-pending losers once a
-  // success is selected (or selection is abandoned).
-  const selectionController = new AbortController();
-  // Candidates receive the parent composed with the any-internal controller.
-  const candidateSignal = parent
-    ? AbortSignal.any([parent, selectionController.signal])
-    : selectionController.signal;
-
-  const owned = createOwned(candidateSignal, () => {
-    // Loser failures are secondary (observed, never unhandled). A candidate
-    // rejection is not itself terminal — any() keeps waiting for a success.
-  });
 
   // Materialize the iterable once (workers would start in the same JS turn).
   let workerFns: Array<(signal: AbortSignal) => Awaitable<T>>;
@@ -99,6 +87,19 @@ export function any<T>(
     }
   }
 
+  // An any-internal controller used ONLY to cancel still-pending losers once a
+  // success is selected (or selection is abandoned).
+  const selectionController = new AbortController();
+  // Candidates receive the parent composed with the any-internal controller.
+  const candidateSignal = parent
+    ? AbortSignal.any([parent, selectionController.signal])
+    : selectionController.signal;
+
+  const owned = createOwned(candidateSignal, () => {
+    // Loser failures are secondary (observed, never unhandled). A candidate
+    // rejection is not itself terminal — any() keeps waiting for a success.
+  });
+
   const workerCount = workerFns.length;
   // Fixed-size, filled by INPUT index so the all-fail AggregateError preserves
   // reasons in INPUT ORDER — exactly aligned with native Promise.any (ECMAScript
@@ -121,35 +122,38 @@ export function any<T>(
   return new Promise<T>((resolve, reject) => {
     let selected = false;
 
+    function detachParent(): void {
+      if (parent) {
+        parent.removeEventListener('abort', onParentAbort);
+      }
+    }
+
     // Parent abort is authoritative only if it happens before a success wins.
-    function selectParentAbort(): void {
+    function onParentAbort(): void {
       if (selected || !parent?.aborted) return;
       selected = true;
+      detachParent();
+      const reason = parent.reason;
       // Candidates already observe the parent abort via AbortSignal.any; no
       // need to abort selectionController. Await teardown, then reject with the
       // authoritative parent reason.
       void owned.settle().then(() => {
-        reject(parent.reason);
+        reject(reason);
       });
     }
 
     if (parent) {
       if (parent.aborted) {
-        selectParentAbort();
+        onParentAbort();
       } else {
-        parent.addEventListener(
-          'abort',
-          () => {
-            selectParentAbort();
-          },
-          { once: true },
-        );
+        parent.addEventListener('abort', onParentAbort, { once: true });
       }
     }
 
     function selectSuccess(value: T): void {
       if (selected) return;
       selected = true;
+      detachParent();
       // Request cancellation of every still-pending loser.
       if (!selectionController.signal.aborted) {
         selectionController.abort(LOST_SELECTION_REASON);
@@ -162,6 +166,7 @@ export function any<T>(
     function selectAllFailed(): void {
       if (selected) return;
       selected = true;
+      detachParent();
       // All candidates already rejected; nothing left to cancel.
       void owned.settle().then(() => {
         reject(new AggregateError(errors, ALL_FAILED_MESSAGE));
@@ -186,9 +191,8 @@ export function any<T>(
 
 // Shared reason for loser cancellation once a success is selected. Frozen so no
 // consumer can mutate it across any() calls (a DOMException is extensible by
-// default; a mutable shared instance would leak into unrelated calls — the same
-// cross-call mutation bug Run 010A found with race's shared reason). Identity is
-// not part of the contract (losers observe name/message/type via
+// default; a mutable shared instance would leak into unrelated calls). Identity
+// is not part of the contract (losers observe name/message/type via
 // throwIfAborted / signal.reason), so a shared immutable sentinel is safe.
 const LOST_SELECTION_REASON = Object.freeze(
   new DOMException('Lost selection', 'AbortError'),
