@@ -1,8 +1,9 @@
 import { type Awaitable, createOwned } from './internal/owned.js';
 import { composeSignal, requestCancellation } from './internal/signal.js';
+import { setSafeTimeout } from './internal/timer.js';
 import { assertFiniteNonNegative } from './internal/validate.js';
 
-interface TimeoutOptions {
+export interface TimeoutOptions {
   /** External/parent AbortSignal. Parent abort reason wins if it aborts first. */
   signal?: AbortSignal;
 }
@@ -35,45 +36,69 @@ export function timeout<T>(
   }
   assertFiniteNonNegative(milliseconds, 'milliseconds');
 
-  const { controller, signal } = composeSignal(options.signal);
-  // Track the worker promise so teardown is awaited after a timeout fires.
+  const parent = options.signal;
+  // Already-aborted parent: reject immediately WITHOUT starting the worker.
+  if (parent?.aborted) {
+    return Promise.reject(parent.reason);
+  }
+
+  // For ms === 0 the deadline is already elapsed: reject immediately WITHOUT
+  // starting the worker so no unawaited work can ever leak.
+  if (milliseconds === 0) {
+    return Promise.reject(createTimeoutError());
+  }
+
+  const { controller, signal } = composeSignal(parent);
+  // Track the worker promise so teardown is awaited after a timeout or abort.
   // A worker rejection after the signal aborted is a teardown casualty.
   const owned = createOwned(signal, () => {});
 
-  let timer: ReturnType<typeof setTimeout> | undefined;
-
-  const workerPromise: Promise<T> = (async () => {
-    try {
-      return await worker(signal);
-    } catch (error) {
-      // Observe the rejection through `owned` for teardown tracking, but the
-      // authoritative error is decided below by signal state.
-      owned.track(Promise.reject(error));
-      throw error;
-    }
-  })();
+  const workerPromise: Promise<T> = (async () => worker(signal))();
   owned.track(workerPromise);
-
-  // For ms === 0 the deadline is immediate: abort before the worker can win.
-  if (milliseconds === 0) {
-    requestCancellation(controller, signal, createTimeoutError());
-  }
 
   return new Promise<T>((resolve, reject) => {
     let settled = false;
+    let cancelTimer: (() => void) | undefined;
+
+    function cleanup(): void {
+      if (cancelTimer !== undefined) {
+        cancelTimer();
+        cancelTimer = undefined;
+      }
+      signal.removeEventListener('abort', onAbort);
+    }
 
     function finishResolve(value: T): void {
       if (settled) return;
       settled = true;
-      if (timer !== undefined) clearTimeout(timer);
+      cleanup();
       resolve(value);
     }
 
     function finishReject(error: unknown): void {
       if (settled) return;
       settled = true;
-      if (timer !== undefined) clearTimeout(timer);
+      cleanup();
       reject(error);
+    }
+
+    // If parent aborts while worker is running, clear the deadline timer,
+    // await worker teardown, and reject with the authoritative signal reason
+    // (even if the worker resolves cleanly on abort).
+    function onAbort(): void {
+      if (settled) return;
+      cleanup();
+      const reason = signal.reason;
+      void owned.settle().then(() => {
+        finishReject(reason);
+      });
+    }
+
+    signal.addEventListener('abort', onAbort, { once: true });
+    // The worker can synchronously abort the parent before the listener exists.
+    if (signal.aborted) {
+      onAbort();
+      return;
     }
 
     workerPromise.then(
@@ -96,18 +121,13 @@ export function timeout<T>(
     );
 
     // Own timer for strong-teardown semantics (NOT AbortSignal.timeout).
-    timer = setTimeout(() => {
+    cancelTimer = setSafeTimeout(() => {
+      cancelTimer = undefined;
       requestCancellation(controller, signal, createTimeoutError());
       // Await owned teardown, THEN reject with the authoritative reason.
       void owned.settle().then(() => {
         finishReject(signal.aborted ? signal.reason : createTimeoutError());
       });
     }, milliseconds);
-
-    if (signal.aborted) {
-      // Already aborted at entry: reject immediately with the reason.
-      owned.recordCancellation(signal.reason);
-      finishReject(signal.reason);
-    }
   });
 }

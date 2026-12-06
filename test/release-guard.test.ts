@@ -3,22 +3,22 @@
 
 import { describe, expect, it } from 'vitest';
 import {
-  assertPrerelease,
   assertRepositoryUrl,
+  assertValidSemver,
   assertVersionNotPublished,
-  deriveBetaTag,
+  deriveDistTag,
   isPrereleaseVersion,
 } from '../scripts/release-guard.mjs';
 
 describe('isPrereleaseVersion', () => {
-  it('accepts beta prereleases', () => {
+  it('accepts prereleases', () => {
     expect(isPrereleaseVersion('0.1.0-beta.1')).toBe(true);
     expect(isPrereleaseVersion('0.1.0-beta.0')).toBe(true);
+    expect(isPrereleaseVersion('0.1.0-rc.1')).toBe(true);
   });
 
   it('rejects stable and malformed versions', () => {
     expect(isPrereleaseVersion('0.1.0')).toBe(false);
-    expect(isPrereleaseVersion('0.1.0-beta')).toBe(true); // valid semver prerelease
     expect(isPrereleaseVersion('abc')).toBe(false);
     expect(isPrereleaseVersion('1.2')).toBe(false);
     expect(isPrereleaseVersion('1.2.3')).toBe(false);
@@ -28,41 +28,41 @@ describe('isPrereleaseVersion', () => {
   });
 });
 
-describe('assertPrerelease (stable-version guard)', () => {
-  it('accepts a future beta prerelease', () => {
-    expect(assertPrerelease('0.1.0-beta.1')).toBe('0.1.0-beta.1');
-  });
-
-  it('rejects the stable 0.1.0 (must not be publishable via beta workflow)', () => {
-    expect(() => assertPrerelease('0.1.0')).toThrow(/not a prerelease/);
+describe('assertValidSemver', () => {
+  it('accepts stable and prerelease semver', () => {
+    expect(assertValidSemver('0.1.0')).toBe('0.1.0');
+    expect(assertValidSemver('0.1.0-beta.1')).toBe('0.1.0-beta.1');
+    expect(assertValidSemver('1.2.3')).toBe('1.2.3');
   });
 
   it('rejects malformed versions', () => {
-    expect(() => assertPrerelease('nope')).toThrow(/not a prerelease/);
-    expect(() => assertPrerelease('1.2.3')).toThrow(/not a prerelease/);
+    expect(() => assertValidSemver('nope')).toThrow(/not a valid semver/);
+    expect(() => assertValidSemver('0.1')).toThrow(/not a valid semver/);
+    expect(() => assertValidSemver('0.1.0-')).toThrow(/not a valid semver/);
+    expect(() => assertValidSemver('v0.1.0')).toThrow(/not a valid semver/);
   });
 });
 
-describe('deriveBetaTag (prerelease-tag guard)', () => {
-  it('maps any beta prerelease to the beta tag, never latest', () => {
-    expect(deriveBetaTag('0.1.0-beta.1')).toBe('beta');
-    expect(deriveBetaTag('0.1.0-beta.9')).toBe('beta');
+describe('deriveDistTag', () => {
+  it('maps prereleases to beta and stable versions to latest', () => {
+    expect(deriveDistTag('0.1.0-beta.1')).toBe('beta');
+    expect(deriveDistTag('0.1.0-rc.1')).toBe('beta');
+    expect(deriveDistTag('0.1.0')).toBe('latest');
+    expect(deriveDistTag('1.0.0')).toBe('latest');
   });
 
-  it('refuses to derive a tag for a stable version', () => {
-    expect(() => deriveBetaTag('0.1.0')).toThrow();
+  it('refuses to derive a tag for malformed versions', () => {
+    expect(() => deriveDistTag('bad')).toThrow();
   });
 });
 
 describe('assertVersionNotPublished (existing-version guard)', () => {
   it('accepts a version not on npm', () => {
-    expect(assertVersionNotPublished('0.1.0-beta.1', false)).toBe(
-      '0.1.0-beta.1',
-    );
+    expect(assertVersionNotPublished('0.1.0', false)).toBe('0.1.0');
   });
 
   it('rejects an already-published version (npm versions are immutable)', () => {
-    expect(() => assertVersionNotPublished('0.1.0-beta.0', true)).toThrow(
+    expect(() => assertVersionNotPublished('0.1.0-beta.1', true)).toThrow(
       /already exists on npm/,
     );
   });

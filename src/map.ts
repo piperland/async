@@ -1,7 +1,7 @@
 import type { Awaitable } from './internal/owned.js';
 import { composeSignal } from './internal/signal.js';
 
-interface MapOptions {
+export interface MapOptions {
   /** Maximum number of concurrently running workers. REQUIRED. */
   concurrency: number;
   /** External/parent AbortSignal. Parent abort stops the map. */
@@ -29,8 +29,20 @@ export function map<T, R>(
   if (iterable == null) {
     throw new TypeError('map(iterable, mapper) requires an iterable');
   }
+  const hasAsyncIter =
+    typeof (iterable as AsyncIterable<T>)[Symbol.asyncIterator] === 'function';
+  const hasSyncIter =
+    typeof (iterable as Iterable<T>)[Symbol.iterator] === 'function';
+  if (!hasAsyncIter && !hasSyncIter) {
+    throw new TypeError('map(iterable, mapper) requires an iterable');
+  }
   if (typeof mapper !== 'function') {
     throw new TypeError('map(iterable, mapper) requires a mapper function');
+  }
+  if (options == null || typeof options !== 'object') {
+    throw new TypeError(
+      'map(iterable, mapper, options) requires an options object with concurrency',
+    );
   }
   const { concurrency } = options;
   if (
@@ -40,6 +52,11 @@ export function map<T, R>(
     throw new RangeError(
       `map concurrency must be a positive integer (>= 1) or Infinity, got ${String(concurrency)}`,
     );
+  }
+
+  // Already-aborted parent: reject immediately without opening the iterator.
+  if (options.signal?.aborted) {
+    return Promise.reject(options.signal.reason);
   }
 
   const { controller, signal } = composeSignal(options.signal);
@@ -52,10 +69,9 @@ export function map<T, R>(
   let index = 0;
 
   // Normalize to an async iterator (sync iterables are wrapped).
-  const asyncIterator =
-    typeof (iterable as AsyncIterable<T>)[Symbol.asyncIterator] === 'function'
-      ? (iterable as AsyncIterable<T>)[Symbol.asyncIterator]()
-      : (iterable as Iterable<T>)[Symbol.iterator]();
+  const asyncIterator = hasAsyncIter
+    ? (iterable as AsyncIterable<T>)[Symbol.asyncIterator]()
+    : (iterable as Iterable<T>)[Symbol.iterator]();
 
   // Track whether we must call iterator.return() on early stop.
   let iteratorClosed = false;
@@ -73,6 +89,7 @@ export function map<T, R>(
   }
 
   return (async () => {
+    let hasPullError = false;
     let pullError: unknown;
     let finished = false;
 
@@ -92,10 +109,20 @@ export function map<T, R>(
         } catch (error) {
           await closeIterator();
           finished = true;
-          if (pullError === undefined) pullError = error;
+          if (!hasPullError) {
+            hasPullError = true;
+            pullError = error;
+          }
           return;
         }
         if (next.done) {
+          finished = true;
+          return;
+        }
+        // Re-check abort AFTER awaiting next() so a late-resolving async
+        // iterator never launches a new mapper invocation post-abort.
+        if (signal.aborted || finished) {
+          await closeIterator();
           finished = true;
           return;
         }
@@ -106,11 +133,15 @@ export function map<T, R>(
           results[i] = value;
         } catch (error) {
           // First authoritative worker failure (fail-fast): cancel siblings.
-          if (pullError === undefined && !signal.aborted) {
+          if (!hasPullError && !signal.aborted) {
+            hasPullError = true;
             pullError = error;
             internalAbort = true;
+            finished = true;
             controller.abort(error);
+            await closeIterator();
           }
+          return;
         }
       }
     }
@@ -125,7 +156,7 @@ export function map<T, R>(
           if (signal.aborted) {
             await closeIterator();
             finished = true;
-            return;
+            break;
           }
           let next: IteratorResult<T>;
           try {
@@ -133,10 +164,18 @@ export function map<T, R>(
           } catch (error) {
             await closeIterator();
             finished = true;
-            if (pullError === undefined) pullError = error;
-            return;
+            if (!hasPullError) {
+              hasPullError = true;
+              pullError = error;
+            }
+            break;
           }
           if (next.done) {
+            finished = true;
+            break;
+          }
+          if (signal.aborted || finished) {
+            await closeIterator();
             finished = true;
             break;
           }
@@ -146,9 +185,11 @@ export function map<T, R>(
             try {
               results[i] = await mapper(item, i, signal);
             } catch (error) {
-              if (pullError === undefined && !signal.aborted) {
+              if (!hasPullError && !signal.aborted) {
+                hasPullError = true;
                 pullError = error;
                 internalAbort = true;
+                finished = true;
                 controller.abort(error);
               }
             }
@@ -158,6 +199,9 @@ export function map<T, R>(
         }
         while (inflight.size > 0) {
           await Promise.allSettled([...inflight]);
+        }
+        if (signal.aborted) {
+          await closeIterator();
         }
       }
       runners.push(unboundedRunner());
@@ -174,7 +218,7 @@ export function map<T, R>(
     });
 
     // Determine the authoritative result.
-    if (pullError !== undefined) {
+    if (hasPullError) {
       throw pullError;
     }
     if (signal.aborted && !internalAbort) {

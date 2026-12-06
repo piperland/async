@@ -34,10 +34,12 @@ export function deferred<T = void>(): {
 export type OwnedTracker = {
   /** Attach an owned promise; observes its rejection without swallowing the caller's own await. */
   track: (promise: Promise<unknown>) => void;
-  /** Record cancellation as the terminal cause if nothing prior. */
+  /** Record cancellation or failure as the terminal cause if nothing prior. */
   recordCancellation: (reason: unknown) => void;
   /** Await all tracked promises to settle. */
   settle: () => Promise<void>;
+  /** Whether an authoritative failure has been recorded (distinguishes `undefined` rejections). */
+  readonly hasFailure: boolean;
   /** First authoritative failure, or undefined. */
   readonly failure: unknown;
 };
@@ -57,6 +59,7 @@ export function createOwned(
   onChildFailure: (error: unknown) => void,
 ): OwnedTracker {
   const pending = new Set<Promise<unknown>>();
+  let hasFailure = false;
   let failure: unknown;
 
   function track(promise: Promise<unknown>): void {
@@ -66,7 +69,8 @@ export function createOwned(
       (error) => {
         pending.delete(promise);
         // A rejection after the signal aborted is a teardown casualty.
-        if (failure === undefined && !signal.aborted) {
+        if (!hasFailure && !signal.aborted) {
+          hasFailure = true;
           failure = error;
           onChildFailure(error);
         }
@@ -78,7 +82,8 @@ export function createOwned(
   }
 
   function recordCancellation(reason: unknown): void {
-    if (failure === undefined) {
+    if (!hasFailure) {
+      hasFailure = true;
       failure = reason;
     }
   }
@@ -93,6 +98,9 @@ export function createOwned(
     track,
     recordCancellation,
     settle,
+    get hasFailure(): boolean {
+      return hasFailure;
+    },
     get failure(): unknown {
       return failure;
     },

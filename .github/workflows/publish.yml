@@ -1,24 +1,5 @@
-# Piper Async — npm release workflow (trusted publishing).
-# Manual trigger ONLY. Prerelease-only for the beta phase.
-#
-# Security model:
-#   - GitHub Actions OIDC + npm Trusted Publishing (`npm trust github`).
-#     NO long-lived npm token, NO NODE_AUTH_TOKEN / NPM_TOKEN secret.
-#   - setup-node with registry-url generates the publish token from the OIDC
-#     identity (id-token: write). npm publish authenticates via that
-#     short-lived token.
-#   - Filename `publish.yml` is a TRUST INVARIANT: the npm trusted-publisher
-#     config is bound to this exact filename. Do not rename the workflow
-#     without reconfiguring npm trust.
-#   - No package-manager caching in the release job (release security > speed).
-#
-# Guards (all enforced by scripts/release-guard.mjs, tested in
-# test/release-guard.test.ts):
-#   - existing-version guard: refuses to publish a version already on npm
-#     (versions are immutable).
-#   - stable-version guard: refuses non-prerelease versions (beta phase).
-#   - prerelease-tag guard: any prerelease publishes with --tag beta, never latest.
-#   - source check: refuses a run from any repository other than piperland/async.
+# Piper Async — npm release workflow (trusted publishing + provenance).
+# Manual trigger ONLY. Supports both stable (latest) and prerelease (beta) versions.
 
 name: publish
 
@@ -26,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version to publish (e.g. 0.1.0-beta.1)'
+        description: 'Version to publish (e.g. 0.1.0 or 0.1.0-beta.2)'
         required: true
         type: string
 
@@ -51,25 +32,40 @@ jobs:
       - name: Install
         run: pnpm install --frozen-lockfile
       - name: Validate package source
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_REF: ${{ github.ref }}
         run: |
+          test "$RELEASE_REF" = "refs/tags/v$RELEASE_VERSION" || { echo "Release must run from the matching version tag"; exit 1; }
           node -e "const p = require('./package.json');
             if (p.name !== '@piperland/async') throw new Error('unexpected name: ' + p.name);
-            if (p.version !== '${{ inputs.version }}') { console.error('package.json version', p.version, '!= input', '${{ inputs.version }}'); process.exit(1); }"
+            if (p.version !== process.env.RELEASE_VERSION) { console.error('package.json version', p.version, '!= input', process.env.RELEASE_VERSION); process.exit(1); }"
       - name: Release guards
-        run: node scripts/release-guard.mjs "${{ inputs.version }}" "${{ github.repository }}"
+        id: guard
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+        run: |
+          node scripts/release-guard.mjs "$RELEASE_VERSION" "$RELEASE_REPOSITORY"
+          TAG=$(node scripts/release-guard.mjs --no-registry --print-tag "$RELEASE_VERSION")
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
       - name: Typecheck
         run: pnpm typecheck
       - name: Lint
         run: pnpm lint
-      - name: Test
+      - name: Test (Node)
         run: pnpm test
       - name: Build
         run: pnpm build
+      - name: Runtime parity (Node)
+        run: node test/runtime-parity.mjs
+      - name: Examples smoke
+        run: pnpm test:examples
+      - name: Test (Cloudflare Workers)
+        run: pnpm test:workers
       - name: Inspect pack
         run: pnpm pack --dry-run
-      # Trusted publishing: setup-node sets NODE_AUTH_TOKEN from OIDC (no secret).
-      # Prerelease => beta tag (never latest) per beta-phase policy.
-      - name: Publish
-        run: pnpm publish --access public --tag beta --no-git-checks
+      - name: Publish with provenance
+        run: pnpm publish --access public --tag "${{ steps.guard.outputs.tag }}" --provenance --no-git-checks
       - name: Verify dist-tags
         run: npm view @piperland/async dist-tags --json
